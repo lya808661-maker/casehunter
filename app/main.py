@@ -4,11 +4,15 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from app.api.v1 import auth, forensics
 from app.core.config import settings
-from app.db.session import Base, engine
+from app.db.session import Base, engine, SessionLocal
 import app.models  # noqa: F401
 
 Base.metadata.create_all(bind=engine)
-
+db = SessionLocal()
+try:
+    auth.ensure_default_admin(db)
+finally:
+    db.close()    
 app = FastAPI(
     title=settings.APP_NAME,
     version=settings.APP_VERSION,
