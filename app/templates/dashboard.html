@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CaseHunter - منصة التحقيق الجنائي الرقمي</title>
+  <style>
+    body { font-family: Tahoma, Arial, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
+    .container { max-width: 1100px; margin: auto; }
+    .topbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 14px 18px; margin-bottom: 18px; }
+    .nav-links { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .nav-links a { color: #e2e8f0; text-decoration: none; padding: 7px 12px; border-radius: 6px; background: #0f172a; border: 1px solid #334155; font-size: 13px; }
+    .nav-links a:hover { border-color: #38bdf8; color: #38bdf8; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 18px; margin-bottom: 18px; }
+    h1, h2, h3 { margin-top: 0; color: #38bdf8; }
+    h1 { font-size: 20px; margin: 0; }
+    input, textarea, select, button { padding: 9px 12px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; margin: 4px 0; }
+    button { background: #0284c7; border: none; cursor: pointer; font-weight: bold; }
+    button:hover { background: #0369a1; }
+    button.danger { background: #b91c1c; }
+    button.danger:hover { background: #991b1b; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+    th, td { border: 1px solid #334155; padding: 8px; text-align: right; word-break: break-all; }
+    th { background: #0f172a; color: #7dd3fc; }
+    .ok { color: #4ade80; font-weight: bold; }
+    .bad { color: #f87171; font-weight: bold; }
+    pre { background: #090d16; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12px; direction: ltr; text-align: left; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="topbar">
+      <h1>CaseHunter — نظام التحقيق الجنائي الرقمي وسلسلة العهدة</h1>
+      <div class="nav-links">
+        <a href="/">لوحة التحكم</a>
+        <a href="/cases">القضايا</a>
+        <a href="/evidence">الأدلة والعهدة</a>
+        <span id="authStatus">جاري التحقق...</span>
+        <button class="danger" onclick="logout()">تسجيل خروج</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>1. إدارة القضايا</h2>
+      <div class="row">
+        <input id="caseNumber" placeholder="رقم القضية مثل CASE-2026-01" />
+        <input id="caseTitle" placeholder="عنوان القضية" />
+        <input id="caseDesc" placeholder="وصف مختصر" />
+        <button onclick="createCase()">إنشاء قضية</button>
+        <button onclick="loadCases()">تحديث القضايا</button>
+      </div>
+      <div class="row" style="margin-top:10px;">
+        <label for="caseSelect">القضية المختارة:</label>
+        <select id="caseSelect" onchange="loadEvidence()"></select>
+        <button onclick="downloadReport('json')">تقرير JSON</button>
+        <button onclick="downloadReport('pdf')">تقرير PDF</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>2. استقبال الأدلة والتحقق من السلامة</h2>
+      <div class="row">
+        <input id="evidenceFile" type="file" />
+        <button onclick="uploadEvidence()">رفع الدليل وحساب البصمة</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>الرمز</th>
+            <th>اسم الملف</th>
+            <th>النوع</th>
+            <th>SHA-256</th>
+            <th>الحالة</th>
+            <th>إجراءات</th>
+          </tr>
+        </thead>
+        <tbody id="evidenceBody"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>3. سلسلة العهدة (Chain of Custody) ونتائج التحليل</h2>
+      <pre id="outputBox">ستظهر هنا تفاصيل سلسلة العهدة والتحقق من السلامة...</pre>
+    </div>
+  </div>
+
+  <script>
+    const API = "/api/v1";
+    const analysisCache = {};
+
+    function getToken() {
+      return localStorage.getItem("casehunter_token");
+    }
+
+    function redirectToLogin() {
+      localStorage.removeItem("casehunter_token");
+      window.location.href = "/login";
+    }
+
+    function logout() {
+      redirectToLogin();
+    }
+
+    function headers(extra = {}) {
+      const activeToken = getToken();
+      const base = activeToken ? { Authorization: "Bearer " + activeToken } : {};
+      return Object.assign({}, base, extra);
+    }
+
+    async function handleResponse(res) {
+      if (res.status === 401) {
+        redirectToLogin();
+        return null;
+      }
+      return res;
+    }
+
+    async function initDashboard() {
+      const token = getToken();
+      if (!token) {
+        window.location.href = "/login";
+        return;
+      }
+      document.getElementById("authStatus").innerHTML = `<span class="ok">الجلسة نشطة</span>`;
+      await loadCases();
+    }
+
+    async function createCase() {
+      const rawRes = await fetch(`${API}/forensics/cases`, {
+        method: "POST",
+        headers: headers({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          case_number: document.getElementById("caseNumber").value,
+          title: document.getElementById("caseTitle").value,
+          description: document.getElementById("caseDesc").value
+        })
+      });
+      const res = await handleResponse(rawRes);
+      if (!res) return;
+      const data = await res.json();
+      document.getElementById("outputBox").textContent = JSON.stringify(data, null, 2);
+      if (res.ok) {
+        document.getElementById("caseNumber").value = "";
+        document.getElementById("caseTitle").value = "";
+        document.getElementById("caseDesc").value = "";
+        await loadCases(data.id);
+      }
+    }
+
+    async function loadCases(selectId = null) {
+      const rawRes = await fetch(`${API}/forensics/cases`, { headers: headers() });
+      const res = await handleResponse(rawRes);
+      if (!res || !res.ok) return;
+      const cases = await res.json();
+      const sel = document.getElementById("caseSelect");
+      sel.innerHTML = "";
+      for (const c of cases) {
+        const opt = document.createElement("option");
+        opt.value = c.id;
+        opt.textContent = `#${c.id} - ${c.case_number} (${c.title})`;
+        if (selectId && c.id === selectId) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      if (cases.length > 0) {
+        await loadEvidence();
+      } else {
+        document.getElementById("evidenceBody").innerHTML = "";
+      }
+    }
+
+    async function uploadEvidence() {
+      const caseId = document.getElementById("caseSelect").value;
+      const fileInput = document.getElementById("evidenceFile");
+      if (!caseId || !fileInput.files.length) return alert("اختر قضية وملفاً أولاً");
+      const form = new FormData();
+      form.append("file", fileInput.files[0]);
+      const rawRes = await fetch(`${API}/forensics/cases/${caseId}/evidence`, {
+        method: "POST",
+        headers: headers(),
+        body: form
+      });
+      const res = await handleResponse(rawRes);
+      if (!res) return;
+      const data = await res.json();
+      document.getElementById("outputBox").textContent = JSON.stringify(data, null, 2);
+      fileInput.value = "";
+      await loadEvidence();
+    }
+
+    async function loadEvidence() {
+      const caseId = document.getElementById("caseSelect").value;
+      if (!caseId) return;
+      const rawRes = await fetch(`${API}/forensics/cases/${caseId}/evidence`, { headers: headers() });
+      const res = await handleResponse(rawRes);
+      if (!res || !res.ok) return;
+      const items = await res.json();
+      const tbody = document.getElementById("evidenceBody");
+      tbody.innerHTML = "";
+      for (const ev of items) {
+        analysisCache[ev.id] = ev.analysis_json;
+        const cls = ev.integrity_status === "verified" ? "ok" : "bad";
+        tbody.innerHTML += `
+          <tr>
+            <td>${ev.evidence_code}</td>
+            <td>${ev.original_filename}</td>
+            <td>${ev.mime_detected}</td>
+            <td>${ev.sha256_hash.slice(0, 18)}...</td>
+            <td class="${cls}">${ev.integrity_status}</td>
+            <td>
+              <button onclick="verifyEv(${ev.id})">تحقق</button>
+              <button onclick="viewCustody(${ev.id})">العهدة</button>
+              <button onclick="showAnalysis(${ev.id})">التحليل</button>
+            </td>
+          </tr>`;
+      }
+    }
+
+    async function verifyEv(evId) {
+      const rawRes = await fetch(`${API}/forensics/evidence/${evId}/verify`, {
+        method: "POST",
+        headers: headers()
+      });
+      const res = await handleResponse(rawRes);
+      if (!res) return;
+      const data = await res.json();
+      document.getElementById("outputBox").textContent = JSON.stringify(data, null, 2);
+      await loadEvidence();
+    }
+
+    async function viewCustody(evId) {
+      const rawRes = await fetch(`${API}/forensics/evidence/${evId}/custody`, { headers: headers() });
+      const res = await handleResponse(rawRes);
+      if (!res) return;
+      const data = await res.json();
+      document.getElementById("outputBox").textContent = JSON.stringify(data, null, 2);
+    }
+
+    function showAnalysis(evId) {
+      const rawJson = analysisCache[evId];
+      if (!rawJson) {
+        document.getElementById("outputBox").textContent = "لا توجد بيانات تحليل متاحة لهذا الدليل.";
+        return;
+      }
+      try {
+        document.getElementById("outputBox").textContent = JSON.stringify(JSON.parse(rawJson), null, 2);
+      } catch {
+        document.getElementById("outputBox").textContent = rawJson;
+      }
+    }
+
+    async function downloadReport(fmt) {
+      const caseId = document.getElementById("caseSelect").value;
+      if (!caseId) return;
+      const rawRes = await fetch(`${API}/forensics/cases/${caseId}/report?format=${fmt}`, {
+        headers: headers()
+      });
+      const res = await handleResponse(rawRes);
+      if (!res || !res.ok) return;
+      if (fmt === "pdf") {
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `case_${caseId}_forensic_report.pdf`;
+        a.click();
+        URL.revokeObjectURL(url);
+      } else {
+        const data = await res.json();
+        document.getElementById("outputBox").textContent = JSON.stringify(data, null, 2);
+      }
+    }
+
+    initDashboard();
+  </script>
+</body>
+</html>

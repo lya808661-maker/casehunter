@@ -1,0 +1,28 @@
+# البيئة الوهمية وملفات Python المؤقتة
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# الأسرار والإعدادات المحلية
+.env
+.env.*
+!.env.example
+
+# قواعد البيانات والتخزين المحلي
+*.db
+*.sqlite
+*.sqlite3
+vault/
+reports/
+
+# إعدادات المحررات ونظام التشغيل
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
