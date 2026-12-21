@@ -21,6 +21,7 @@
     button.danger:hover { background: #991b1b; }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
     .hint { color: #94a3b8; font-size: 12px; margin-top: 8px; line-height: 1.7; }
+    .role-banner { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px 14px; margin-bottom: 18px; font-size: 13px; color: #cbd5e1; }
     table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
     th, td { border: 1px solid #334155; padding: 8px; text-align: right; word-break: break-all; }
     th { background: #0f172a; color: #7dd3fc; }
@@ -42,6 +43,8 @@
       </div>
     </div>
 
+    <div id="roleBanner" class="role-banner">جاري تحميل صلاحيات الحساب...</div>
+
     <div class="card">
       <h2>1. إدارة القضايا</h2>
       <div class="row">
@@ -56,6 +59,7 @@
         <select id="caseSelect" onchange="loadEvidence()"></select>
         <button onclick="downloadReport('json')">تقرير JSON</button>
         <button onclick="downloadReport('pdf')">تقرير PDF</button>
+        <button id="deleteCaseBtn" class="danger" style="display:none;" onclick="deleteSelectedCase()">حذف القضية (Admin)</button>
       </div>
     </div>
 
@@ -69,7 +73,7 @@
         />
         <button onclick="uploadEvidence()">رفع الدليل وحساب البصمة</button>
       </div>
-      <div class="hint">الحد الأقصى: 5 GB — يُمنع رفع الملفات التنفيذية أو غير المسموحة (.exe, .bat, .cmd, .ps1, .sh, .vbs, .js, .msi, .dll).</div>
+      <div class="hint">الحد الأقصى: 5 MB — يُمنع رفع الملفات التنفيذية أو غير المسموحة (.exe, .bat, .cmd, .ps1, .sh, .vbs, .js, .msi, .dll).</div>
       <table>
         <thead>
           <tr>
@@ -95,7 +99,7 @@
     const API = "/api/v1";
     const analysisCache = {};
 
-    const FIVE_GB_BYTES = 5 * 1024 * 1024 * 1024;
+    const FIVE_MB_BYTES = 5 * 1024 * 1024;
     const ALLOWED_EXTS = new Set([
       ".dd", ".raw", ".e01", ".aff", ".img", ".iso",
       ".log", ".txt", ".csv", ".json", ".xml",
@@ -110,6 +114,10 @@
 
     function getToken() {
       return localStorage.getItem("casehunter_token");
+    }
+
+    function getRole() {
+      return (localStorage.getItem("casehunter_role") || "").toLowerCase();
     }
 
     function redirectToLogin() {
@@ -154,10 +162,24 @@
       if (file.size === 0) {
         return "مرفوض: الملف المحدد فارغ (0 بايت).";
       }
-      if (file.size > FIVE_GB_BYTES) {
-        return "مرفوض: حجم الملف يتجاوز الحد الأقصى المسموح وهو 5 GB.";
+      if (file.size > FIVE_MB_BYTES) {
+        return "مرفوض: حجم الملف يتجاوز الحد الأقصى المسموح وهو 5 MB.";
       }
       return null;
+    }
+
+    function applyRoleUI() {
+      const role = getRole();
+      const banner = document.getElementById("roleBanner");
+      const deleteBtn = document.getElementById("deleteCaseBtn");
+
+      if (role === "admin") {
+        banner.innerHTML = `<span class="ok">صلاحيات المدير (Admin):</span> وصول كامل لجميع القضايا والأدلة والتقارير وصلاحية حذف القضايا.`;
+        if (deleteBtn) deleteBtn.style.display = "inline-block";
+      } else {
+        banner.innerHTML = `<strong>صلاحيات المحقق (Investigator):</strong> عرض القضايا المسندة لك فقط، إنشاء قضايا، رفع أدلة (بحد أقصى 5 MB)، فحص السلامة، ومتابعة سلسلة العهدة (بدون صلاحية حذف القضايا).`;
+        if (deleteBtn) deleteBtn.style.display = "none";
+      }
     }
 
     async function initDashboard() {
@@ -170,6 +192,7 @@
       const username = localStorage.getItem("casehunter_username");
       const badgeText = username ? `الجلسة نشطة (${username}${role ? " - " + role : ""})` : "الجلسة نشطة";
       document.getElementById("authStatus").innerHTML = `<span class="ok">${badgeText}</span>`;
+      applyRoleUI();
       await loadCases();
     }
 
@@ -200,6 +223,28 @@
         alert(`تم إنشاء القضية — رقم القضية المولّد: ${data.case_number}`);
       } else {
         alert(data.detail || "تعذر إنشاء القضية");
+      }
+    }
+
+    async function deleteSelectedCase() {
+      const caseId = document.getElementById("caseSelect").value;
+      if (!caseId) return alert("اختر قضية أولاً");
+      if (!confirm("هل أنت متأكد من حذف هذه القضية نهائياً؟ (متاح للمدير فقط)")) return;
+
+      const rawRes = await fetch(`${API}/forensics/cases/${caseId}`, {
+        method: "DELETE",
+        headers: headers()
+      });
+      const res = await handleResponse(rawRes);
+      if (!res) return;
+
+      if (res.ok || res.status === 204) {
+        document.getElementById("outputBox").textContent = JSON.stringify({ deleted_case_id: Number(caseId), status: "deleted" }, null, 2);
+        await loadCases();
+        alert("تم حذف القضية بنجاح");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        alert(err.detail || "غير مسموح أو تعذر حذف القضية");
       }
     }
 
@@ -342,20 +387,22 @@
         document.getElementById("outputBox").textContent = JSON.stringify(data, null, 2);
       }
     }
-async function openEvidence(evId) {
-  const rawRes = await fetch(`${API}/forensics/evidence/${evId}/file`, {
-    headers: headers()
-  });
-  const res = await handleResponse(rawRes);
-  if (!res) return;
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    return alert(err.detail || "تعذر فتح الملف");
-  }
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  window.open(url, "_blank", "noopener,noreferrer");
-}
+
+    async function openEvidence(evId) {
+      const rawRes = await fetch(`${API}/forensics/evidence/${evId}/file`, {
+        headers: headers()
+      });
+      const res = await handleResponse(rawRes);
+      if (!res) return;
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        return alert(err.detail || "تعذر فتح الملف");
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+
     initDashboard();
   </script>
 </body>

@@ -20,7 +20,6 @@
     button.danger { background: #b91c1c; }
     button.danger:hover { background: #991b1b; }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    .hint { color: #94a3b8; font-size: 12px; margin-top: 8px; line-height: 1.7; }
     .policy-box { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px 12px; margin-top: 10px; font-size: 12px; color: #cbd5e1; line-height: 1.7; }
     table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
     th, td { border: 1px solid #334155; padding: 8px; text-align: right; word-break: break-all; }
@@ -56,7 +55,8 @@
         <button onclick="uploadEvidence()">رفع الدليل وحساب البصمة</button>
       </div>
       <div class="policy-box">
-        <div><strong>الحد الأقصى لحجم ملف الدليل:</strong> 5 جيجابايت (5 GB) — يُحسب SHA-256 و SHA-512 بالأجزاء لحماية الذاكرة.</div>
+        <div><strong>الحد الأقصى لحجم ملف الدليل:</strong> 5 ميجابايت (5 MB) — يُحسب SHA-256 و SHA-512 بالأجزاء لحماية الذاكرة.</div>
+        <div id="rolePolicyNote"><strong>الدور الحالي:</strong> جاري التحقق من الصلاحيات...</div>
         <div><strong>الامتدادات المسموحة:</strong> .dd, .raw, .e01, .aff, .img, .iso, .log, .txt, .csv, .json, .xml, .pcap, .pcapng, .zip, .7z, .tar, .gz, .pdf, .png, .jpg, .jpeg</div>
         <div class="bad">ممنوع تماماً رفع الملفات التنفيذية أو البرمجية الخطيرة مثل (.exe, .bat, .cmd, .ps1, .sh, .vbs, .js, .msi, .dll).</div>
       </div>
@@ -90,7 +90,7 @@
     const API = "/api/v1";
     const analysisCache = {};
 
-    const FIVE_GB_BYTES = 5 * 1024 * 1024 * 1024;
+    const FIVE_MB_BYTES = 5 * 1024 * 1024;
     const ALLOWED_EXTS = new Set([
       ".dd", ".raw", ".e01", ".aff", ".img", ".iso",
       ".log", ".txt", ".csv", ".json", ".xml",
@@ -107,8 +107,14 @@
       return localStorage.getItem("casehunter_token");
     }
 
+    function getRole() {
+      return (localStorage.getItem("casehunter_role") || "").toLowerCase();
+    }
+
     function logout() {
       localStorage.removeItem("casehunter_token");
+      localStorage.removeItem("casehunter_role");
+      localStorage.removeItem("casehunter_username");
       window.location.href = "/login";
     }
 
@@ -123,6 +129,25 @@
         return null;
       }
       return res;
+    }
+
+    function applyRoleUI() {
+      const role = getRole();
+      const username = localStorage.getItem("casehunter_username");
+      const statusEl = document.getElementById("authStatus");
+      const policyEl = document.getElementById("rolePolicyNote");
+
+      if (statusEl && username) {
+        statusEl.textContent = `الجلسة نشطة (${username}${role ? " - " + role : ""})`;
+      }
+
+      if (policyEl) {
+        if (role === "admin") {
+          policyEl.innerHTML = '<strong>الدور الحالي:</strong> <span class="ok">مدير النظام (Admin)</span> — صلاحيات كاملة على جميع القضايا والأدلة وسلسلة العهدة.';
+        } else {
+          policyEl.textContent = "الدور الحالي: محقق (Investigator) — صلاحيات محددة على القضايا المسندة لك فقط (رفع الأدلة حتى 5 MB، التحقق من السلامة، وعرض سلسلة العهدة).";
+        }
+      }
     }
 
     function formatSize(bytes) {
@@ -150,8 +175,8 @@
       if (file.size === 0) {
         return "مرفوض: الملف المحدد فارغ (0 بايت).";
       }
-      if (file.size > FIVE_GB_BYTES) {
-        return `مرفوض: حجم الملف (${formatSize(file.size)}) يتجاوز الحد الأقصى المسموح وهو 5 GB.`;
+      if (file.size > FIVE_MB_BYTES) {
+        return `مرفوض: حجم الملف (${formatSize(file.size)}) يتجاوز الحد الأقصى المسموح وهو 5 MB.`;
       }
       return null;
     }
@@ -177,6 +202,8 @@
       }
       if (cases.length > 0) {
         await loadEvidence();
+      } else {
+        document.getElementById("evidenceBody").innerHTML = "";
       }
     }
 
@@ -206,13 +233,20 @@
       });
       const res = await guardSession(raw);
       if (!res) return;
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       document.getElementById("outputBox").textContent = JSON.stringify(data, null, 2);
       if (!res.ok) {
         alert(data.detail || "تعذر رفع الدليل");
       }
       fileInput.value = "";
       await loadEvidence();
+    }
+
+    function makeCell(text, className = "") {
+      const td = document.createElement("td");
+      td.textContent = text ?? "-";
+      if (className) td.className = className;
+      return td;
     }
 
     async function loadEvidence() {
@@ -224,23 +258,42 @@
       const items = await res.json();
       const tbody = document.getElementById("evidenceBody");
       tbody.innerHTML = "";
+
       for (const ev of items) {
         analysisCache[ev.id] = ev.analysis_json;
-        const cls = ev.integrity_status === "verified" ? "ok" : "bad";
-        tbody.innerHTML += `
-          <tr>
-            <td>${ev.evidence_code}</td>
-            <td>${ev.original_filename}</td>
-            <td>${formatSize(ev.size_bytes)}</td>
-            <td>${ev.mime_detected}</td>
-            <td>${ev.sha256_hash.slice(0, 18)}...</td>
-            <td class="${cls}">${ev.integrity_status}</td>
-            <td>
-              <button onclick="verifyEv(${ev.id})">تحقق</button>
-              <button onclick="viewCustody(${ev.id})">العهدة</button>
-              <button onclick="showAnalysis(${ev.id})">التحليل</button>
-            </td>
-          </tr>`;
+        const tr = document.createElement("tr");
+
+        tr.appendChild(makeCell(ev.evidence_code));
+        tr.appendChild(makeCell(ev.original_filename));
+        tr.appendChild(makeCell(formatSize(ev.size_bytes)));
+        tr.appendChild(makeCell(ev.mime_detected));
+        tr.appendChild(makeCell(String(ev.sha256_hash || "").slice(0, 18) + "..."));
+
+        const statusCls = ev.integrity_status === "verified" ? "ok" : "bad";
+        tr.appendChild(makeCell(ev.integrity_status, statusCls));
+
+        const actionsTd = document.createElement("td");
+
+        const verifyBtn = document.createElement("button");
+        verifyBtn.textContent = "تحقق";
+        verifyBtn.onclick = () => verifyEv(ev.id);
+
+        const custodyBtn = document.createElement("button");
+        custodyBtn.textContent = "العهدة";
+        custodyBtn.onclick = () => viewCustody(ev.id);
+
+        const analysisBtn = document.createElement("button");
+        analysisBtn.textContent = "التحليل";
+        analysisBtn.onclick = () => showAnalysis(ev.id);
+
+        actionsTd.appendChild(verifyBtn);
+        actionsTd.appendChild(document.createTextNode(" "));
+        actionsTd.appendChild(custodyBtn);
+        actionsTd.appendChild(document.createTextNode(" "));
+        actionsTd.appendChild(analysisBtn);
+
+        tr.appendChild(actionsTd);
+        tbody.appendChild(tr);
       }
     }
 
@@ -251,7 +304,7 @@
       });
       const res = await guardSession(raw);
       if (!res) return;
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       document.getElementById("outputBox").textContent = JSON.stringify(data, null, 2);
       await loadEvidence();
     }
@@ -260,7 +313,7 @@
       const raw = await fetch(`${API}/forensics/evidence/${evId}/custody`, { headers: headers() });
       const res = await guardSession(raw);
       if (!res) return;
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       document.getElementById("outputBox").textContent = JSON.stringify(data, null, 2);
     }
 
@@ -280,6 +333,7 @@
     if (!getToken()) {
       window.location.href = "/login";
     } else {
+      applyRoleUI();
       loadCases();
     }
   </script>

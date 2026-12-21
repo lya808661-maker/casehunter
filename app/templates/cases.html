@@ -21,11 +21,11 @@
     button.danger:hover { background: #991b1b; }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
     .hint { color: #94a3b8; font-size: 12px; margin-top: 8px; }
+    .role-banner { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px 14px; margin-bottom: 18px; font-size: 13px; color: #cbd5e1; }
     table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
     th, td { border: 1px solid #334155; padding: 9px; text-align: right; }
     th { background: #0f172a; color: #7dd3fc; }
     .ok { color: #4ade80; font-weight: bold; }
-    .err { color: #f87171; font-weight: bold; }
     pre { background: #090d16; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12px; direction: ltr; text-align: left; }
   </style>
 </head>
@@ -41,6 +41,8 @@
         <button class="danger" onclick="logout()">تسجيل خروج</button>
       </div>
     </div>
+
+    <div id="roleBanner" class="role-banner">جاري تحميل صلاحيات الحساب...</div>
 
     <div class="card">
       <h2>إضافة قضية جديدة</h2>
@@ -82,18 +84,33 @@
     const API = "/api/v1";
     let allCases = [];
 
+    function escapeHtml(value) {
+      return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
     function getToken() {
       return localStorage.getItem("casehunter_token");
     }
 
+    function getRole() {
+      return (localStorage.getItem("casehunter_role") || "").toLowerCase();
+    }
+
     function logout() {
       localStorage.removeItem("casehunter_token");
+      localStorage.removeItem("casehunter_role");
+      localStorage.removeItem("casehunter_username");
       window.location.href = "/login";
     }
 
     function headers(extra = {}) {
-      const t = getToken();
-      return Object.assign({}, t ? { Authorization: "Bearer " + t } : {}, extra);
+      const token = getToken();
+      return Object.assign({}, token ? { Authorization: "Bearer " + token } : {}, extra);
     }
 
     async function guardSession(res) {
@@ -102,6 +119,23 @@
         return null;
       }
       return res;
+    }
+
+    function applyRoleUI() {
+      const role = getRole();
+      const username = localStorage.getItem("casehunter_username");
+      const statusEl = document.getElementById("authStatus");
+      const banner = document.getElementById("roleBanner");
+
+      if (statusEl && username) {
+        statusEl.textContent = `الجلسة نشطة (${username}${role ? " - " + role : ""})`;
+      }
+
+      if (role === "admin") {
+        banner.innerHTML = `<span class="ok">صلاحيات المدير (Admin):</span> وصول كامل لجميع القضايا، تصدير التقارير، وحذف القضايا.`;
+      } else {
+        banner.innerHTML = `<strong>صلاحيات المحقق (Investigator):</strong> عرض القضايا المسندة لك فقط، إنشاء قضايا جديدة، وتصدير التقارير الخاصة بها (بدون صلاحية حذف القضايا).`;
+      }
     }
 
     async function createCase() {
@@ -122,7 +156,8 @@
       });
       const res = await guardSession(raw);
       if (!res) return;
-      const data = await res.json();
+
+      const data = await res.json().catch(() => ({}));
       document.getElementById("outputBox").textContent = JSON.stringify(data, null, 2);
 
       if (res.ok) {
@@ -135,46 +170,92 @@
       }
     }
 
+    async function deleteCase(caseId) {
+      if (!confirm("هل أنت متأكد من حذف هذه القضية نهائياً؟ (متاح للمدير فقط)")) return;
+
+      const raw = await fetch(`${API}/forensics/cases/${caseId}`, {
+        method: "DELETE",
+        headers: headers()
+      });
+      const res = await guardSession(raw);
+      if (!res) return;
+
+      if (res.ok || res.status === 204) {
+        document.getElementById("outputBox").textContent = JSON.stringify(
+          { deleted_case_id: caseId, status: "deleted" },
+          null,
+          2
+        );
+        await loadCases();
+        alert("تم حذف القضية بنجاح");
+      } else {
+        const err = await res.json().catch(() => ({}));
+        alert(err.detail || "غير مسموح أو تعذر حذف القضية");
+      }
+    }
+
     async function loadCases() {
       const raw = await fetch(`${API}/forensics/cases`, { headers: headers() });
       const res = await guardSession(raw);
-      if (!res || !res.ok) return;
+      if (!res) return;
+
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        document.getElementById("outputBox").textContent = JSON.stringify(err, null, 2);
+        return alert(err.detail || "تعذر تحميل قائمة القضايا");
+      }
+
       allCases = await res.json();
       renderCases();
     }
 
     function renderCases() {
       const q = document.getElementById("searchInput").value.trim().toLowerCase();
+      const role = getRole();
       const tbody = document.getElementById("casesBody");
       tbody.innerHTML = "";
-      const filtered = allCases.filter(c =>
-        (c.case_number || "").toLowerCase().includes(q) ||
-        (c.title || "").toLowerCase().includes(q) ||
-        (c.description || "").toLowerCase().includes(q)
+
+      const filtered = allCases.filter((c) =>
+        String(c.case_number || "").toLowerCase().includes(q) ||
+        String(c.title || "").toLowerCase().includes(q) ||
+        String(c.description || "").toLowerCase().includes(q)
       );
 
       for (const c of filtered) {
+        const safeId = Number(c.id);
+        const deleteBtnHtml = role === "admin"
+          ? `<button class="danger" onclick="deleteCase(${safeId})">حذف</button>`
+          : "";
+
         tbody.innerHTML += `
           <tr>
-            <td>#${c.id}</td>
-            <td><strong>${c.case_number}</strong></td>
-            <td>${c.title}</td>
-            <td>${c.description || "-"}</td>
+            <td>#${escapeHtml(safeId)}</td>
+            <td><strong>${escapeHtml(c.case_number)}</strong></td>
+            <td>${escapeHtml(c.title)}</td>
+            <td>${escapeHtml(c.description || "-")}</td>
             <td>
-              <a href="/evidence?case_id=${c.id}" style="color:#38bdf8; margin-left:8px;">فتح الأدلة</a>
-              <button onclick="exportReport(${c.id}, 'json')">JSON</button>
-              <button onclick="exportReport(${c.id}, 'pdf')">PDF</button>
+              <a href="/evidence?case_id=${encodeURIComponent(safeId)}" style="color:#38bdf8; margin-left:8px;">فتح الأدلة</a>
+              <button onclick="exportReport(${safeId}, 'json')">JSON</button>
+              <button onclick="exportReport(${safeId}, 'pdf')">PDF</button>
+              ${deleteBtnHtml}
             </td>
           </tr>`;
       }
     }
 
     async function exportReport(caseId, fmt) {
-      const raw = await fetch(`${API}/forensics/cases/${caseId}/report?format=${fmt}`, {
+      const raw = await fetch(`${API}/forensics/cases/${caseId}/report?format=${encodeURIComponent(fmt)}`, {
         headers: headers()
       });
       const res = await guardSession(raw);
-      if (!res || !res.ok) return;
+      if (!res) return;
+
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        document.getElementById("outputBox").textContent = JSON.stringify(err, null, 2);
+        return alert(err.detail || "تعذر تصدير التقرير");
+      }
+
       if (fmt === "pdf") {
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
@@ -192,6 +273,7 @@
     if (!getToken()) {
       window.location.href = "/login";
     } else {
+      applyRoleUI();
       loadCases();
     }
   </script>

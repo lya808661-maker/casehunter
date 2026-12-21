@@ -11,10 +11,11 @@
     label { display: block; margin: 12px 0 6px; font-size: 14px; color: #cbd5e1; }
     input { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #fff; box-sizing: border-box; }
     button { width: 100%; margin-top: 16px; padding: 11px; border: 0; border-radius: 8px; background: #2563eb; color: #fff; font-weight: bold; cursor: pointer; }
-    button:hover { background: #1d4ed8; }
+    button:hover:not(:disabled) { background: #1d4ed8; }
+    button:disabled { opacity: 0.65; cursor: not-allowed; }
     .quick-roles { display: flex; gap: 8px; margin-top: 12px; }
     .quick-roles button { margin-top: 0; padding: 8px; font-size: 12px; background: #0f172a; border: 1px solid #475569; color: #e2e8f0; }
-    .quick-roles button:hover { border-color: #38bdf8; color: #38bdf8; background: #0f172a; }
+    .quick-roles button:hover:not(:disabled) { border-color: #38bdf8; color: #38bdf8; background: #0f172a; }
     .hint { color: #94a3b8; font-size: 12px; margin-top: 12px; line-height: 1.6; }
     .err { color: #f87171; font-size: 13px; margin-top: 10px; min-height: 18px; }
   </style>
@@ -27,7 +28,7 @@
       <input id="username" name="username" required value="investigator" />
       <label for="password">كلمة المرور</label>
       <input id="password" name="password" type="password" required value="Investigator@123" />
-      <button type="submit">دخول</button>
+      <button id="submitBtn" type="submit">دخول</button>
       <div class="quick-roles">
         <button type="button" onclick="fillRole('investigator', 'Investigator@123')">حساب محقق (Investigator)</button>
         <button type="button" onclick="fillRole('admin', 'Admin@123')">حساب مسؤول (Admin)</button>
@@ -39,6 +40,10 @@
     </form>
   </div>
   <script>
+    if (localStorage.getItem("casehunter_token")) {
+      window.location.href = "/";
+    }
+
     function fillRole(user, pass) {
       document.getElementById("username").value = user;
       document.getElementById("password").value = pass;
@@ -48,25 +53,37 @@
     document.getElementById("loginForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const errEl = document.getElementById("errMsg");
+      const submitBtn = document.getElementById("submitBtn");
       errEl.textContent = "";
-      const formData = new URLSearchParams();
-      formData.append("username", document.getElementById("username").value);
-      formData.append("password", document.getElementById("password").value);
+      submitBtn.disabled = true;
 
-      const res = await fetch("/api/v1/auth/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: formData
-      });
-      if (!res.ok) {
-        errEl.textContent = "بيانات الدخول غير صحيحة";
-        return;
+      try {
+        const formData = new URLSearchParams();
+        formData.append("username", document.getElementById("username").value.trim());
+        formData.append("password", document.getElementById("password").value);
+
+        const res = await fetch("/api/v1/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: formData
+        });
+
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          errEl.textContent = errData.detail || "بيانات الدخول غير صحيحة";
+          return;
+        }
+
+        const data = await res.json();
+        localStorage.setItem("casehunter_token", data.access_token);
+        localStorage.setItem("casehunter_role", data.role || "");
+        localStorage.setItem("casehunter_username", data.username || "");
+        window.location.href = "/";
+      } catch {
+        errEl.textContent = "تعذر الاتصال بالخادم، تأكد من تشغيل النظام.";
+      } finally {
+        submitBtn.disabled = false;
       }
-      const data = await res.json();
-      localStorage.setItem("casehunter_token", data.access_token);
-      localStorage.setItem("casehunter_role", data.role || "");
-      localStorage.setItem("casehunter_username", data.username || "");
-      window.location.href = "/";
     });
   </script>
 </body>
