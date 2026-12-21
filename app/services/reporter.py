@@ -1,12 +1,73 @@
 import hashlib
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import ImageReader
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 from sqlalchemy.orm import Session
 from app.models.models import Case, CustodyLog, Evidence
+
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+TEXT_EXTENSIONS = {".log", ".txt", ".csv", ".json", ".xml", ".md"}
+
+_ARABIC_FONT_NAME = "Helvetica"
+_ARABIC_BOLD_FONT_NAME = "Helvetica-Bold"
+_FONT_REGISTERED = False
+
+
+def _has_arabic(text: str) -> bool:
+    return any("\u0600" <= ch <= "\u06FF" or "\u0750" <= ch <= "\u077F" for ch in (text or ""))
+
+
+def _register_arabic_font() -> None:
+    global _ARABIC_FONT_NAME, _ARABIC_BOLD_FONT_NAME, _FONT_REGISTERED
+    if _FONT_REGISTERED:
+        return
+
+    candidates = [
+        (r"C:\Windows\Fonts\arial.ttf", r"C:\Windows\Fonts\arialbd.ttf", "CaseHunterArial"),
+        (r"C:\Windows\Fonts\tahoma.ttf", r"C:\Windows\Fonts\tahomabd.ttf", "CaseHunterTahoma"),
+        (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "CaseHunterDejaVu",
+        ),
+    ]
+
+    for regular_path, bold_path, font_key in candidates:
+        if os.path.exists(regular_path):
+            try:
+                pdfmetrics.registerFont(TTFont(font_key, regular_path))
+                _ARABIC_FONT_NAME = font_key
+                if os.path.exists(bold_path):
+                    pdfmetrics.registerFont(TTFont(f"{font_key}-Bold", bold_path))
+                    _ARABIC_BOLD_FONT_NAME = f"{font_key}-Bold"
+                else:
+                    _ARABIC_BOLD_FONT_NAME = font_key
+                _FONT_REGISTERED = True
+                return
+            except Exception:
+                continue
+
+    _FONT_REGISTERED = True
+
+
+def _shape_text(text: str) -> str:
+    s = str(text or "")
+    if not _has_arabic(s):
+        return s
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+
+        reshaped = arabic_reshaper.reshape(s)
+        return get_display(reshaped)
+    except Exception:
+        return s
 
 
 def _format_human_size(size_bytes: int) -> str:
@@ -19,15 +80,15 @@ def _format_human_size(size_bytes: int) -> str:
     return f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
 
 
-def _read_text_preview(storage_path: Path, max_chars: int = 1200) -> str:
+def _read_text_content(storage_path: Path, max_chars: int = 15000) -> str:
     if not storage_path.exists() or not storage_path.is_file():
         return ""
-    if storage_path.suffix.lower() not in {".log", ".txt", ".csv", ".json", ".xml", ".md"}:
+    if storage_path.suffix.lower() not in TEXT_EXTENSIONS:
         return ""
     try:
         with storage_path.open("rb") as f:
-            raw = f.read(16384)
-        text = raw.decode("utf-8", errors="ignore").strip()
+            raw = f.read(262144)
+        text = raw.decode("utf-8", errors="replace")
         return text[:max_chars]
     except OSError:
         return ""
@@ -61,7 +122,8 @@ def build_case_report_data(db: Session, case_id: int) -> dict:
             parsed_analysis = {}
 
         text_iocs = parsed_analysis.get("text_iocs") or {}
-        text_preview = _read_text_preview(Path(ev.storage_path))
+        ev_path = Path(ev.storage_path)
+        text_content = _read_text_content(ev_path)
 
         evidence_blocks.append(
             {
@@ -79,7 +141,7 @@ def build_case_report_data(db: Session, case_id: int) -> dict:
                 "urls": text_iocs.get("urls", []),
                 "ipv4": text_iocs.get("ipv4", []),
                 "emails": text_iocs.get("emails", []),
-                "text_preview": text_preview,
+                "text_content": text_content,
                 "custody_chain": [
                     {
                         "id": lg.id,
@@ -114,6 +176,7 @@ def build_case_report_data(db: Session, case_id: int) -> dict:
 
 
 def export_case_pdf(report_data: dict, output_path: Path) -> Path:
+    _register_arabic_font()
     c = canvas.Canvas(str(output_path), pagesize=A4)
     width, height = A4
     margin_x = 45
@@ -126,11 +189,22 @@ def export_case_pdf(report_data: dict, output_path: Path) -> Path:
             c.showPage()
             y = height - 50
 
-    def write_line(text: str, step: int = 15, bold: bool = False):
+    def write_line(text: str, step: int = 16, bold: bool = False):
         nonlocal y
         ensure_space(step + 6)
-        c.setFont("Helvetica-Bold" if bold else "Helvetica", 10 if bold else 9)
-        c.drawString(margin_x, y, str(text)[:115])
+        raw_str = str(text)
+        is_ar = _has_arabic(raw_str)
+        font_name = (
+            (_ARABIC_BOLD_FONT_NAME if bold else _ARABIC_FONT_NAME)
+            if is_ar
+            else ("Helvetica-Bold" if bold else "Helvetica")
+        )
+        c.setFont(font_name, 10 if bold else 9)
+        rendered = _shape_text(raw_str[:115])
+        if is_ar:
+            c.drawRightString(width - margin_x, y, rendered)
+        else:
+            c.drawString(margin_x, y, rendered)
         y -= step
 
     case = report_data["case"]
@@ -155,18 +229,20 @@ def export_case_pdf(report_data: dict, output_path: Path) -> Path:
 
         # 1) تضمين الصورة داخل الـ PDF إذا كان الدليل صورة
         storage_file = Path(ev.get("storage_path", ""))
-        if str(ev.get("mime_detected", "")).startswith("image/") and storage_file.exists():
+        ext = storage_file.suffix.lower()
+        is_image = str(ev.get("mime_detected", "")).startswith("image/") or ext in IMAGE_EXTENSIONS
+        if is_image and storage_file.exists():
             try:
                 img_reader = ImageReader(str(storage_file))
                 iw, ih = img_reader.getSize()
                 max_w = usable_width
-                max_h = 200
+                max_h = 220
                 scale = min(max_w / float(iw), max_h / float(ih), 1.0)
-                draw_w = iw * scale
-                draw_h = ih * scale
+                draw_w = max(iw * scale, 40.0)
+                draw_h = max(ih * scale, 40.0)
 
-                ensure_space(int(draw_h) + 25)
-                write_line("Attached Image Evidence:", bold=True, step=16)
+                ensure_space(int(draw_h) + 28)
+                write_line("Attached Image:", bold=True, step=16)
                 c.drawImage(
                     img_reader,
                     margin_x,
@@ -176,11 +252,22 @@ def export_case_pdf(report_data: dict, output_path: Path) -> Path:
                     preserveAspectRatio=True,
                     mask="auto",
                 )
-                y -= int(draw_h) + 16
+                y -= int(draw_h) + 18
             except Exception as exc:
-                write_line(f"Image preview skipped: {exc}")
+                write_line(f"Image preview error: {exc}")
 
-        # 2) طباعة الروابط والمؤشرات المستخرجة
+        # 2) طباعة أي كلام موجود داخل الملف النصي
+        text_content = ev.get("text_content") or ""
+        if text_content.strip():
+            write_line("File Content:", bold=True, step=16)
+            for raw_line in text_content.splitlines()[:150]:
+                if raw_line == "":
+                    y -= 8
+                    continue
+                for idx in range(0, len(raw_line), 90):
+                    write_line(raw_line[idx : idx + 90], step=15)
+
+        # 3) طباعة الروابط والمؤشرات المستخرجة
         urls = ev.get("urls") or []
         if urls:
             write_line("Extracted URLs:", bold=True, step=15)
@@ -190,17 +277,6 @@ def export_case_pdf(report_data: dict, output_path: Path) -> Path:
         ipv4_list = ev.get("ipv4") or []
         if ipv4_list:
             write_line(f"Extracted IPv4: {', '.join(ipv4_list[:20])}", step=15)
-
-        # 3) طباعة مقتطف من الكلام / النص داخل الملف
-        preview_text = (ev.get("text_preview") or "").strip()
-        if preview_text:
-            write_line("Extracted File Content Preview:", bold=True, step=15)
-            for raw_line in preview_text.splitlines()[:35]:
-                clean_line = raw_line.strip()
-                if not clean_line:
-                    continue
-                for idx in range(0, len(clean_line), 105):
-                    write_line(f"  {clean_line[idx:idx + 105]}", step=14)
 
         # 4) سلسلة العهدة
         write_line(f"Custody Entries: {len(ev['custody_chain'])}", bold=True, step=16)

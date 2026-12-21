@@ -1,8 +1,8 @@
 import json
-from pathlib import Path
 import secrets
-from typing import List, Optional
 import uuid
+from pathlib import Path
+from typing import List, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
@@ -19,14 +19,12 @@ from app.services.vault import check_evidence_integrity, save_evidence_to_vault
 
 router = APIRouter(prefix="/forensics", tags=["Forensics & Chain of Custody"])
 
-# الحد الأقصى المسموح لملف الدليل: 5 جيجابايت (أو قيمة أعلى إن وُجدت في settings)
 FIVE_GB_BYTES = 5 * 1024 * 1024 * 1024
 MAX_EVIDENCE_BYTES = max(
     FIVE_GB_BYTES,
     int(getattr(settings, "MAX_UPLOAD_SIZE_BYTES", FIVE_GB_BYTES)),
 )
 
-# الامتدادات المسموحة للأدلة الرقمية (عدّلها حسب حاجة مشروعك)
 ALLOWED_EVIDENCE_EXTENSIONS: set[str] = {
     ".dd",
     ".raw",
@@ -51,7 +49,6 @@ ALLOWED_EVIDENCE_EXTENSIONS: set[str] = {
     ".jpeg",
 }
 
-# الامتدادات التنفيذية والخطيرة المحظورة تماماً
 BLOCKED_EVIDENCE_EXTENSIONS: set[str] = {
     ".exe",
     ".bat",
@@ -81,7 +78,6 @@ BLOCKED_EVIDENCE_EXTENSIONS: set[str] = {
 
 
 def _generate_unique_case_number(db: Session) -> str:
-    """توليد رقم قضية فريد تلقائياً بعد إدخال الاسم والوصف."""
     for _ in range(10):
         candidate = f"CASE-{secrets.token_hex(3).upper()}"
         exists = db.query(Case.id).filter(Case.case_number == candidate).first()
@@ -91,7 +87,6 @@ def _generate_unique_case_number(db: Session) -> str:
 
 
 def _validate_evidence_file_metadata(filename: str, content_type: Optional[str]) -> str:
-    """التحقق من امتداد الملف وحظر الملفات التنفيذية أو الخطيرة."""
     clean_name = Path(filename).name
     if not clean_name or clean_name in {".", ".."}:
         raise HTTPException(status_code=400, detail="Invalid evidence filename")
@@ -185,13 +180,6 @@ def intake_evidence(
         stored = save_evidence_to_vault(file.file, settings.VAULT_DIR, file.filename)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    
-    if analysis.get("is_executable_signature"):
-       Path(stored["storage_path"]).unlink(missing_ok=True)
-       raise HTTPException(
-        status_code=400,
-        detail="Detected executable binary signature inside uploaded file",
-    )
 
     storage_path = Path(stored["storage_path"])
 
@@ -200,7 +188,6 @@ def intake_evidence(
         raise HTTPException(status_code=400, detail="Uploaded evidence file is empty")
 
     if stored["size_bytes"] > MAX_EVIDENCE_BYTES:
-        # نحذف الملف المخزن فوراً إذا تجاوز 5 GB حتى لا يملأ القرص
         storage_path.unlink(missing_ok=True)
         raise HTTPException(
             status_code=413,
@@ -208,6 +195,14 @@ def intake_evidence(
         )
 
     analysis = analyze_evidence_file(stored["storage_path"], file.filename)
+
+    if analysis.get("is_executable_signature"):
+        storage_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400,
+            detail="Detected executable binary signature inside uploaded file",
+        )
+
     evidence_code = f"EVD-{uuid.uuid4().hex[:8].upper()}"
 
     evidence = Evidence(
@@ -246,6 +241,37 @@ def list_case_evidence(
     current_user: User = Depends(get_current_user),
 ):
     return db.query(Evidence).filter(Evidence.case_id == case_id).order_by(Evidence.id.desc()).all()
+
+
+@router.get("/evidence/{evidence_id}/file")
+def open_evidence_file(
+    evidence_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    evidence = db.query(Evidence).filter(Evidence.id == evidence_id).first()
+    if not evidence:
+        raise HTTPException(status_code=404, detail="Evidence not found")
+
+    file_path = Path(evidence.storage_path)
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Stored evidence file is missing on disk")
+
+    append_custody_log(
+        db=db,
+        evidence_id=evidence.id,
+        action="VIEW",
+        actor=current_user.username,
+        details=f"Opened evidence file '{evidence.original_filename}'",
+    )
+
+    media_type = evidence.mime_detected or "application/octet-stream"
+    return FileResponse(
+        path=str(file_path),
+        media_type=media_type,
+        filename=evidence.original_filename,
+        content_disposition_type="inline",
+    )
 
 
 @router.post("/evidence/{evidence_id}/verify")

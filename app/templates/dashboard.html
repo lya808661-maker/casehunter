@@ -282,6 +282,7 @@
               <button onclick="verifyEv(${ev.id})">تحقق</button>
               <button onclick="viewCustody(${ev.id})">العهدة</button>
               <button onclick="showAnalysis(${ev.id})">التحليل</button>
+              <button onclick="openEvidence(${ev.id})">فتح</button>
             </td>
           </tr>`;
       }
@@ -341,7 +342,20 @@
         document.getElementById("outputBox").textContent = JSON.stringify(data, null, 2);
       }
     }
-
+async function openEvidence(evId) {
+  const rawRes = await fetch(`${API}/forensics/evidence/${evId}/file`, {
+    headers: headers()
+  });
+  const res = await handleResponse(rawRes);
+  if (!res) return;
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    return alert(err.detail || "تعذر فتح الملف");
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  window.open(url, "_blank", "noopener,noreferrer");
+}
     initDashboard();
   </script>
 </body>
