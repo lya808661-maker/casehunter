@@ -24,6 +24,20 @@ def ensure_default_admin(db: Session) -> None:
         db.commit()
 
 
+def ensure_default_investigator(db: Session) -> None:
+    investigator = db.query(User).filter(User.username == "investigator").first()
+    if not investigator:
+        investigator = User(
+            username="investigator",
+            full_name="Digital Forensic Investigator",
+            role="investigator",
+            hashed_password=hash_password("Investigator@123"),
+            is_active=True,
+        )
+        db.add(investigator)
+        db.commit()
+
+
 def get_current_user(
     token: str = Depends(oauth2_scheme),
     db: Session = Depends(get_db),
@@ -49,6 +63,7 @@ def login(
     db: Session = Depends(get_db),
 ):
     ensure_default_admin(db)
+    ensure_default_investigator(db)
     user = db.query(User).filter(User.username == form_data.username).first()
     if not user or not verify_password(form_data.password, user.hashed_password):
         raise HTTPException(

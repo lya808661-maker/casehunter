@@ -11,9 +11,8 @@ class TokenResponse(BaseModel):
 
 
 class CaseCreate(BaseModel):
-    case_number: str = Field(..., min_length=3, max_length=50)
     title: str = Field(..., min_length=3, max_length=200)
-    description: str = ""
+    description: str = Field(default="", max_length=2000)
 
 
 class CaseOut(BaseModel):

@@ -1,36 +1,153 @@
 import json
+from pathlib import Path
+import secrets
+from typing import List, Optional
 import uuid
-from typing import List
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
-from app.services.reporter import build_case_report_data, export_case_pdf
 from sqlalchemy.orm import Session
+
 from app.api.v1.auth import get_current_user
 from app.core.config import settings
 from app.db.session import get_db
 from app.models.models import Case, CustodyLog, Evidence, User
-from app.schemas.schemas import CaseCreate, CaseOut, CustodyLogOut, EvidenceOut
+from app.schemas.schemas import CaseOut, CustodyLogOut, EvidenceOut
 from app.services.analyzer import analyze_evidence_file
 from app.services.custody_service import append_custody_log, verify_custody_chain
+from app.services.reporter import build_case_report_data, export_case_pdf
 from app.services.vault import check_evidence_integrity, save_evidence_to_vault
 
 router = APIRouter(prefix="/forensics", tags=["Forensics & Chain of Custody"])
 
+# الحد الأقصى المسموح لملف الدليل: 5 جيجابايت (أو قيمة أعلى إن وُجدت في settings)
+FIVE_GB_BYTES = 5 * 1024 * 1024 * 1024
+MAX_EVIDENCE_BYTES = max(
+    FIVE_GB_BYTES,
+    int(getattr(settings, "MAX_UPLOAD_SIZE_BYTES", FIVE_GB_BYTES)),
+)
+
+# الامتدادات المسموحة للأدلة الرقمية (عدّلها حسب حاجة مشروعك)
+ALLOWED_EVIDENCE_EXTENSIONS: set[str] = {
+    ".dd",
+    ".raw",
+    ".e01",
+    ".aff",
+    ".img",
+    ".iso",
+    ".log",
+    ".txt",
+    ".csv",
+    ".json",
+    ".xml",
+    ".pcap",
+    ".pcapng",
+    ".zip",
+    ".7z",
+    ".tar",
+    ".gz",
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+}
+
+# الامتدادات التنفيذية والخطيرة المحظورة تماماً
+BLOCKED_EVIDENCE_EXTENSIONS: set[str] = {
+    ".exe",
+    ".bat",
+    ".cmd",
+    ".com",
+    ".msi",
+    ".scr",
+    ".pif",
+    ".ps1",
+    ".psm1",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".wsh",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".apk",
+    ".ipa",
+    ".dll",
+    ".so",
+    ".dylib",
+    ".jar",
+}
+
+
+def _generate_unique_case_number(db: Session) -> str:
+    """توليد رقم قضية فريد تلقائياً بعد إدخال الاسم والوصف."""
+    for _ in range(10):
+        candidate = f"CASE-{secrets.token_hex(3).upper()}"
+        exists = db.query(Case.id).filter(Case.case_number == candidate).first()
+        if not exists:
+            return candidate
+    return f"CASE-{uuid.uuid4().hex[:8].upper()}"
+
+
+def _validate_evidence_file_metadata(filename: str, content_type: Optional[str]) -> str:
+    """التحقق من امتداد الملف وحظر الملفات التنفيذية أو الخطيرة."""
+    clean_name = Path(filename).name
+    if not clean_name or clean_name in {".", ".."}:
+        raise HTTPException(status_code=400, detail="Invalid evidence filename")
+
+    ext = Path(clean_name).suffix.lower()
+    if not ext:
+        raise HTTPException(
+            status_code=400,
+            detail="Evidence file must have a valid extension",
+        )
+
+    if ext in BLOCKED_EVIDENCE_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Executable or high-risk file type '{ext}' is not allowed as direct evidence",
+        )
+
+    if ext not in ALLOWED_EVIDENCE_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"File extension '{ext}' is not in the allowed evidence types",
+        )
+
+    if content_type and any(
+        dangerous in content_type.lower()
+        for dangerous in ("x-msdownload", "x-msdos-program", "x-sh", "x-bat")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Executable content type is not allowed",
+        )
+
+    return ext
+
 
 @router.post("/cases", response_model=CaseOut, status_code=status.HTTP_201_CREATED)
 def create_case(
-    payload: CaseCreate,
+    title: str = Form(...),
+    description: str = Form(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    existing = db.query(Case).filter(Case.case_number == payload.case_number).first()
-    if existing:
-        raise HTTPException(status_code=400, detail="Case number already exists")
+    clean_title = " ".join(title.strip().split())
+    clean_description = description.strip()
+
+    if len(clean_title) < 3:
+        raise HTTPException(status_code=400, detail="Case title must be at least 3 characters")
+    if len(clean_description) < 5:
+        raise HTTPException(status_code=400, detail="Case description is required")
+
+    generated_case_number = _generate_unique_case_number(db)
 
     new_case = Case(
-        case_number=payload.case_number,
-        title=payload.title,
-        description=payload.description,
+        case_number=generated_case_number,
+        title=clean_title,
+        description=clean_description,
         status="open",
         lead_investigator_id=current_user.id,
     )
@@ -62,16 +179,33 @@ def intake_evidence(
     if not file.filename:
         raise HTTPException(status_code=400, detail="Filename is required")
 
+    _validate_evidence_file_metadata(file.filename, file.content_type)
+
     try:
         stored = save_evidence_to_vault(file.file, settings.VAULT_DIR, file.filename)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    
+    if analysis.get("is_executable_signature"):
+       Path(stored["storage_path"]).unlink(missing_ok=True)
+       raise HTTPException(
+        status_code=400,
+        detail="Detected executable binary signature inside uploaded file",
+    )
+
+    storage_path = Path(stored["storage_path"])
 
     if stored["size_bytes"] == 0:
+        storage_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="Uploaded evidence file is empty")
 
-    if stored["size_bytes"] > settings.MAX_UPLOAD_SIZE_BYTES:
-        raise HTTPException(status_code=413, detail="Evidence file exceeds maximum size limit")
+    if stored["size_bytes"] > MAX_EVIDENCE_BYTES:
+        # نحذف الملف المخزن فوراً إذا تجاوز 5 GB حتى لا يملأ القرص
+        storage_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=413,
+            detail="Evidence file exceeds maximum allowed size of 5 GB",
+        )
 
     analysis = analyze_evidence_file(stored["storage_path"], file.filename)
     evidence_code = f"EVD-{uuid.uuid4().hex[:8].upper()}"

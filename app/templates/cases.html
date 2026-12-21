@@ -1,4 +1,4 @@
- <!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="UTF-8" />
@@ -20,10 +20,12 @@
     button.danger { background: #b91c1c; }
     button.danger:hover { background: #991b1b; }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .hint { color: #94a3b8; font-size: 12px; margin-top: 8px; }
     table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
     th, td { border: 1px solid #334155; padding: 9px; text-align: right; }
     th { background: #0f172a; color: #7dd3fc; }
     .ok { color: #4ade80; font-weight: bold; }
+    .err { color: #f87171; font-weight: bold; }
     pre { background: #090d16; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12px; direction: ltr; text-align: left; }
   </style>
 </head>
@@ -43,11 +45,11 @@
     <div class="card">
       <h2>إضافة قضية جديدة</h2>
       <div class="row">
-        <input id="caseNumber" placeholder="رقم القضية مثل CASE-2026-02" />
-        <input id="caseTitle" placeholder="عنوان القضية" />
-        <input id="caseDesc" placeholder="وصف القضية والملابسات" style="min-width: 260px;" />
-        <button onclick="createCase()">حفظ القضية</button>
+        <input id="caseTitle" placeholder="عنوان القضية" style="min-width: 220px;" />
+        <input id="caseDesc" placeholder="وصف القضية والملابسات" style="min-width: 320px;" />
+        <button onclick="createCase()">إنشاء القضية وتوليد الرقم</button>
       </div>
+      <div class="hint">يتم توليد رقم القضية تلقائياً من النظام بعد إدخال العنوان والوصف وحفظ القضية.</div>
     </div>
 
     <div class="card">
@@ -72,7 +74,7 @@
 
     <div class="card">
       <h2>مخرجات التقرير / الاستجابة</h2>
-      <pre id="outputBox">اختر تصدير JSON لأي قضية لعرض تفاصيل التقرير هنا...</pre>
+      <pre id="outputBox">اختر تصدير JSON لأي قضية أو أنشئ قضية جديدة لعرض التفاصيل هنا...</pre>
     </div>
   </div>
 
@@ -103,25 +105,33 @@
     }
 
     async function createCase() {
-      const case_number = document.getElementById("caseNumber").value.trim();
       const title = document.getElementById("caseTitle").value.trim();
       const description = document.getElementById("caseDesc").value.trim();
-      if (!case_number || !title) return alert("أدخل رقم القضية وعنوانها");
+      if (!title || !description) {
+        return alert("أدخل عنوان القضية ووصفها أولاً");
+      }
+
+      const formData = new FormData();
+      formData.append("title", title);
+      formData.append("description", description);
 
       const raw = await fetch(`${API}/forensics/cases`, {
         method: "POST",
-        headers: headers({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ case_number, title, description })
+        headers: headers(),
+        body: formData
       });
       const res = await guardSession(raw);
       if (!res) return;
       const data = await res.json();
       document.getElementById("outputBox").textContent = JSON.stringify(data, null, 2);
+
       if (res.ok) {
-        document.getElementById("caseNumber").value = "";
         document.getElementById("caseTitle").value = "";
         document.getElementById("caseDesc").value = "";
         await loadCases();
+        alert(`تم إنشاء القضية بنجاح — رقم القضية المولّد: ${data.case_number}`);
+      } else {
+        alert(data.detail || "تعذر إنشاء القضية");
       }
     }
 
@@ -147,7 +157,7 @@
         tbody.innerHTML += `
           <tr>
             <td>#${c.id}</td>
-            <td>${c.case_number}</td>
+            <td><strong>${c.case_number}</strong></td>
             <td>${c.title}</td>
             <td>${c.description || "-"}</td>
             <td>

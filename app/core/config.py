@@ -14,7 +14,9 @@ class Settings(BaseSettings):
     VAULT_DIR: Path = BASE_DIR / "vault"
     REPORTS_DIR: Path = BASE_DIR / "reports"
 
-    MAX_UPLOAD_SIZE_BYTES: int = 100 * 1024 * 1024  # 100 MB
+    # الحد الأقصى المسموح لرفع ملف الدليل: 5 جيجابايت
+    MAX_UPLOAD_SIZE_BYTES: int = 5 * 1024 * 1024 * 1024  # 5 GB
+    UPLOAD_CHUNK_SIZE_BYTES: int = 4 * 1024 * 1024  # 4 MB لكل جزء
 
     class Config:
         env_file = ".env"

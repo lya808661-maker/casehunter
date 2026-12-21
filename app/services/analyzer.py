@@ -1,7 +1,7 @@
 import re
 from pathlib import Path
 from typing import Dict, List
-from PIL import Image, ExifTags
+from PIL import ExifTags, Image
 
 MAGIC_SIGNATURES = [
     (b"\x89PNG\r\n\x1a\n", "image/png"),
@@ -13,7 +13,11 @@ MAGIC_SIGNATURES = [
     (b"Rar!\x1a\x07", "application/x-rar-compressed"),
 ]
 
-IPV4_PATTERN = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b")
+EXECUTABLE_MIMES = {"application/x-msdownload", "application/x-elf"}
+
+IPV4_PATTERN = re.compile(
+    r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b"
+)
 URL_PATTERN = re.compile(r"\bhttps?://[^\s<>\"']+\b", re.IGNORECASE)
 EMAIL_PATTERN = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
 SHA256_PATTERN = re.compile(r"\b[a-fA-F0-9]{64}\b")
@@ -56,7 +60,10 @@ def extract_image_metadata(file_path: Path) -> Dict:
 
 
 def extract_text_iocs(file_path: Path, max_bytes: int = 5 * 1024 * 1024) -> Dict[str, List[str]]:
-    raw = file_path.read_bytes()[:max_bytes]
+    # قراءة أول max_bytes فقط مباشرة من الملف لتجنب تحميل ملفات ضخمة كاملة في الذاكرة
+    with file_path.open("rb") as f:
+        raw = f.read(max_bytes)
+
     text = raw.decode("utf-8", errors="ignore")
 
     return {
@@ -72,12 +79,14 @@ def analyze_evidence_file(storage_path_str: str, original_filename: str) -> Dict
     path = Path(storage_path_str)
     detected_mime = detect_magic_type(path)
     ext = Path(original_filename).suffix.lower()
+    is_executable_signature = detected_mime in EXECUTABLE_MIMES
 
     result: Dict = {
         "original_filename": original_filename,
         "extension": ext,
         "detected_mime": detected_mime,
-        "extension_mismatch": False,
+        "is_executable_signature": is_executable_signature,
+        "extension_mismatch": is_executable_signature,
         "image_metadata": None,
         "text_iocs": None,
     }
@@ -88,6 +97,9 @@ def analyze_evidence_file(storage_path_str: str, original_filename: str) -> Dict
         result["extension_mismatch"] = True
     elif ext == ".pdf" and detected_mime != "application/pdf":
         result["extension_mismatch"] = True
+
+    if is_executable_signature:
+        return result
 
     if detected_mime.startswith("image/"):
         result["image_metadata"] = extract_image_metadata(path)

@@ -57,7 +57,7 @@ class Evidence(Base):
 
     case = relationship("Case", back_populates="evidence_items")
     custody_logs = relationship("CustodyLog", back_populates="evidence", cascade="all, delete-orphan")
-
+    case_id = Column(Integer, ForeignKey("cases.id"), nullable=False, index=True)
 
 class CustodyLog(Base):
     __tablename__ = "custody_logs"
@@ -72,3 +72,5 @@ class CustodyLog(Base):
     entry_hash = Column(String(64), nullable=False)
 
     evidence = relationship("Evidence", back_populates="custody_logs")
+
+    
